@@ -1,0 +1,17 @@
+services:
+  readiness-gate:
+    build: .
+    image: readiness-gate-drill:latest
+    container_name: readiness-gate-drill
+    ports:
+      - "8000:8000"
+    environment:
+      # 容器内探测流量走回环访问本服务的 mock 依赖端点
+      APP_BASE_URL: http://127.0.0.1:8000
+      # 实际发包并发上限；实际结束（收到响应/出错）才释放名额
+      MAX_PROBE_CONCURRENCY: "2"
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request;urllib.request.urlopen('http://127.0.0.1:8000/healthz', timeout=2)"]
+      interval: 10s
+      timeout: 3s
+      retries: 5

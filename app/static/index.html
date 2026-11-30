@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Readiness Gate 本地演练控制台</title>
+<style>
+  :root { --bd:#d0d7de; --bg:#f6f8fa; --ok:#1a7f37; --bad:#cf222e; --warn:#9a6700; }
+  * { box-sizing: border-box; }
+  body { font: 14px/1.5 -apple-system,"Segoe UI",Roboto,"PingFang SC","Microsoft YaHei",sans-serif; margin:0; color:#1f2328; }
+  header { background:#24292f; color:#fff; padding:12px 20px; }
+  header h1 { margin:0; font-size:17px; }
+  header a { color:#79c0ff; margin-left:14px; font-size:13px; }
+  main { display:grid; grid-template-columns: 380px 1fr; gap:16px; padding:16px 20px; }
+  .card { border:1px solid var(--bd); border-radius:8px; margin-bottom:16px; overflow:hidden; }
+  .card h2 { margin:0; padding:9px 12px; background:var(--bg); border-bottom:1px solid var(--bd); font-size:14px; }
+  .card .body { padding:12px; }
+  label { display:block; font-size:12px; color:#57606a; margin:8px 0 3px; }
+  input, select { width:100%; padding:6px 8px; border:1px solid var(--bd); border-radius:6px; font-size:13px; }
+  button { padding:6px 12px; border:1px solid rgba(27,31,36,.15); border-radius:6px; background:#f6f8fa; cursor:pointer; font-size:13px; margin:4px 4px 0 0; }
+  button.primary { background:#1f6feb; color:#fff; border-color:#1f6feb; }
+  button.danger { background:#cf222e; color:#fff; border-color:#cf222e; }
+  table { border-collapse:collapse; width:100%; font-size:12.5px; }
+  th,td { border:1px solid var(--bd); padding:5px 7px; text-align:left; vertical-align:top; }
+  th { background:var(--bg); }
+  .pill { display:inline-block; padding:1px 8px; border-radius:999px; font-size:12px; font-weight:600; }
+  .OPEN { background:#dafbe1; color:var(--ok); }
+  .CLOSED { background:#ffebe9; color:var(--bad); }
+  .PENDING { background:#fff8c5; color:var(--warn); }
+  .OK { background:#dafbe1; color:var(--ok); }
+  .TIMEOUT,.ERROR,.UNEXPECTED_STATUS { background:#ffebe9; color:var(--bad); }
+  pre { background:#f6f8fa; border:1px solid var(--bd); border-radius:6px; padding:9px; font-size:12px; overflow:auto; max-height:340px; margin:6px 0 0; }
+  .muted { color:#57606a; font-size:12px; }
+  .row { display:flex; gap:8px; } .row > div { flex:1; }
+  #toast { position:fixed; right:18px; bottom:18px; max-width:420px; }
+  .toast-item { border-radius:8px; padding:10px 14px; margin-top:8px; color:#fff; box-shadow:0 4px 12px rgba(0,0,0,.2); white-space:pre-wrap; font-size:13px; }
+  .toast-ok { background:#1a7f37; } .toast-err { background:#cf222e; }
+  details { margin-top:6px; } summary { cursor:pointer; font-weight:600; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Kubernetes Readiness Gate 本地演练
+    <a href="/docs" target="_blank">Swagger /docs</a>
+    <a href="/healthz" target="_blank">/healthz</a>
+  </h1>
+</header>
+<main>
+<section>
+  <div class="card">
+    <h2>1. 预置模拟依赖（延迟 / 状态码）</h2>
+    <div class="body">
+      <div class="row">
+        <div><label>依赖名</label><input id="dep-name" value="redis"></div>
+        <div><label>延迟 ms</label><input id="dep-delay" type="number" value="1200"></div>
+        <div><label>状态码</label><input id="dep-status" type="number" value="200"></div>
+      </div>
+      <button class="primary" onclick="configDep()">预置依赖</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>2. 登记 Pod（UID / 依赖 / 时限 / 容器状态）</h2>
+    <div class="body">
+      <label>Pod 名称</label><input id="pod-name" value="pod-a">
+      <label>依赖（每行：名称[:期望状态码[:单依赖时限s]]）</label>
+      <input id="pod-deps" value="redis">
+      <div class="row">
+        <div><label>等待时限 s</label><input id="pod-timeout" type="number" step="0.1" value="2"></div>
+        <div><label>容器就绪</label>
+          <select id="pod-ready"><option value="false">false</option><option value="true">true</option></select>
+        </div>
+      </div>
+      <button class="primary" onclick="registerPod()">登记 Pod</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>3. 对选中 Pod 操作</h2>
+    <div class="body">
+      <label>选择 Pod</label><select id="pod-select"></select>
+      <button onclick="probe()">触发探测</button>
+      <button onclick="toggleReady()">切换容器就绪</button>
+      <button class="danger" onclick="replacePod()">同名替换（新 UID）</button>
+      <button class="primary" onclick="business()">试发业务请求</button>
+    </div>
+  </div>
+
+  <div class="card">
+    <h2>管理</h2>
+    <div class="body">
+      <button class="danger" onclick="resetAll()">清空全部状态</button>
+      <button onclick="refresh()">刷新</button>
+      <span class="muted">实发并发上限见 /probe-records</span>
+    </div>
+  </div>
+</section>
+
+<section>
+  <div class="card">
+    <h2>Pod 现状（UID / 容器 / gate / 当前轮）</h2>
+    <div class="body" style="overflow:auto"><table id="pods-table"></table></div>
+  </div>
+  <div class="card">
+    <h2>每轮探测结果</h2>
+    <div class="body" style="overflow:auto"><table id="rounds-table"></table></div>
+  </div>
+  <div class="card">
+    <h2>实际发包记录（singleflight 归并 + 并发名额）</h2>
+    <div class="body" style="overflow:auto"><table id="probe-table"></table></div>
+  </div>
+  <div class="card">
+    <h2>业务接单记录</h2>
+    <div class="body" style="overflow:auto"><table id="biz-table"></table></div>
+  </div>
+  <div class="card">
+    <h2>最近原始响应</h2>
+    <div class="body"><pre id="raw">（操作后显示）</pre></div>
+  </div>
+</section>
+</main>
+<div id="toast"></div>
+
+<script>
+const $ = id => document.getElementById(id);
+async function api(path, opts={}) {
+  const r = await fetch(path, {headers:{'Content-Type':'application/json'}, ...opts});
+  const text = await r.text();
+  let data; try { data = text ? JSON.parse(text) : null; } catch { data = text; }
+  $('raw').textContent = `POST/GET ${path}\nHTTP ${r.status}\n` + JSON.stringify(data, null, 2);
+  if (!r.ok) { toast(`HTTP ${r.status}: ` + JSON.stringify(data?.detail || data), false); throw data; }
+  return data;
+}
+function toast(msg, ok=true) {
+  const el = document.createElement('div');
+  el.className = 'toast-item ' + (ok ? 'toast-ok' : 'toast-err');
+  el.textContent = msg; $('toast').appendChild(el);
+  setTimeout(() => el.remove(), 6000);
+}
+const esc = s => String(s ?? '').replace(/[&<>]/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;'}[c]));
+const pill = v => `<span class="pill ${esc(v)}">${esc(v)}</span>`;
+
+async function configDep() {
+  await api(`/mock/deps/${encodeURIComponent($('dep-name').value)}/config`, {
+    method:'POST', body: JSON.stringify({delay_ms: +$('dep-delay').value, status: +$('dep-status').value})
+  });
+  toast('依赖已预置'); refresh();
+}
+function parseDeps() {
+  return $('pod-deps').value.split(/\n|,/).map(s=>s.trim()).filter(Boolean).map(spec => {
+    const [name, expect, timeout] = spec.split(':');
+    const d = {name};
+    if (expect) d.expect_status = +expect;
+    if (timeout) d.timeout_seconds = +timeout;
+    return d;
+  });
+}
+async function registerPod() {
+  await api('/pods', {method:'POST', body: JSON.stringify({
+    name: $('pod-name').value, dependencies: parseDeps(),
+    timeout_seconds: +$('pod-timeout').value,
+    container_ready: $('pod-ready').value === 'true'
+  })});
+  toast('Pod 已登记'); refresh();
+}
+function selected() { return $('pod-select').value; }
+async function probe() { await api(`/pods/${encodeURIComponent(selected())}/probe`, {method:'POST'}); toast('探测完成'); refresh(); }
+async function toggleReady() {
+  const pods = await api('/pods');
+  const p = pods.find(x => x.name === selected());
+  await api(`/pods/${encodeURIComponent(p.name)}/container-ready`, {method:'PUT', body: JSON.stringify({ready: !p.container_ready})});
+  toast('容器就绪状态已切换'); refresh();
+}
+async function replacePod() {
+  const d = await api(`/pods/${encodeURIComponent(selected())}/replace`, {method:'POST', body: JSON.stringify({
+    name: selected(), dependencies: parseDeps(),
+    timeout_seconds: +$('pod-timeout').value, container_ready: false
+  })});
+  toast(`已替换：旧 ${d.old_uid.slice(0,8)} → 新 ${d.new_pod.uid.slice(0,8)}`); refresh();
+}
+async function business() {
+  try { const d = await api(`/pods/${encodeURIComponent(selected())}/business`, {method:'POST'});
+    toast(`已接单，UID=${d.serving_uid.slice(0,12)}…`); } catch {} refresh();
+}
+async function resetAll() { await api('/admin/reset', {method:'POST'}); toast('已清空'); refresh(); }
+
+function renderPods(pods) {
+  const sel = $('pod-select');
+  sel.innerHTML = pods.map(p => `<option>${esc(p.name)}</option>`).join('');
+  $('pods-table').innerHTML = `<tr><th>名称</th><th>UID</th><th>容器就绪</th><th>gate</th><th>当前轮</th><th>依赖/时限</th><th>历史 UID</th></tr>` +
+    pods.map(p => `<tr><td>${esc(p.name)}</td><td title="${esc(p.uid)}">${esc(p.uid.slice(0,12))}…</td>
+      <td>${p.container_ready ? '✅ true' : '❌ false'}</td><td>${pill(p.gate)}</td>
+      <td>${p.current_round_id ?? '—'}</td>
+      <td>${p.dependencies.map(d=>esc(d.name)).join(', ')}<br><span class="muted">${p.timeout_seconds}s</span></td>
+      <td>${p.history.map(h=>esc(h.uid.slice(0,8))).join('<br>') || '—'}</td></tr>`).join('');
+}
+function renderRounds(rounds) {
+  $('rounds-table').innerHTML = `<tr><th>轮</th><th>Pod</th><th>UID</th><th>通过</th><th>生效</th><th>依赖结果</th><th>耗时ms</th><th>备注</th></tr>` +
+    rounds.slice().reverse().map(r => `<tr><td>${r.id}</td><td>${esc(r.pod_name)}</td>
+      <td title="${esc(r.pod_uid)}">${esc(r.pod_uid.slice(0,8))}</td>
+      <td>${r.passed ? '✅' : '❌'}</td><td>${r.applied ? '是' : '<b>否（旧轮）</b>'}</td>
+      <td>${r.dep_results.map(d=>`${esc(d.name)}:${pill(d.state)}(${d.elapsed_ms}ms${d.http_status?','+d.http_status:''})`).join('<br>')}</td>
+      <td>${r.duration_ms}</td><td class="muted">${esc(r.note||'')}</td></tr>`).join('');
+}
+function renderProbes(payload) {
+  const recs = payload.records || [];
+  $('probe-table').innerHTML = `<tr><td colspan="8" class="muted">实发并发上限 MAX_PROBE_CONCURRENCY=${payload.max_probe_concurrency}；归并的搭车请求不产生新行</td></tr>
+    <tr><th>#</th><th>端点</th><th>排队ms</th><th>实发ms</th><th>HTTP</th><th>归并</th><th>等待者</th><th>错误</th></tr>` +
+    recs.slice().reverse().map(x => `<tr><td>${x.seq}</td><td>${esc(x.method)} ${esc(x.url)}</td>
+      <td>${x.wait_before_send_ms ?? '—'}</td><td>${x.elapsed_ms ?? '—'}</td>
+      <td>${x.http_status ?? '—'}</td><td>${x.coalesced ? `✅ ${x.waiter_count} 等待者` : '否'}</td>
+      <td>${x.waiters.map(w=>`${esc(w.pod_name)}#${w.round_id}/${esc(w.dep_name)}/${w.timeout_seconds}s`).join('<br>')}</td>
+      <td class="muted">${esc(x.error||'')}</td></tr>`).join('');
+}
+function renderBiz(recs) {
+  $('biz-table').innerHTML = `<tr><th>#</th><th>Pod</th><th>接单 UID</th><th>结果</th><th>说明</th><th>ms</th></tr>` +
+    recs.slice().reverse().map(r => `<tr><td>${r.seq}</td><td>${esc(r.pod_name)}</td>
+      <td title="${esc(r.pod_uid)}">${esc(r.pod_uid.slice(0,8))}</td>
+      <td>${r.accepted ? '✅ 接单' : '❌ 拒收'}</td><td>${esc(r.detail)}</td><td>${r.elapsed_ms}</td></tr>`).join('');
+}
+async function refresh() {
+  const [pods, rounds, probes, biz] = await Promise.all([
+    api('/pods'), api('/rounds'), api('/probe-records'), api('/business-records')
+  ]);
+  const keep = selected();
+  renderPods(pods);
+  if (keep && pods.some(p=>p.name===keep)) $('pod-select').value = keep;
+  renderRounds(rounds); renderProbes(probes); renderBiz(biz);
+}
+refresh().catch(()=>{});
+</script>
+</body>
+</html>
