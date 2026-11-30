@@ -33,11 +33,12 @@ MAX_PROBE_CONCURRENCY = int(os.environ.get("MAX_PROBE_CONCURRENCY", "2"))
 
 app = FastAPI(
     title="Kubernetes Readiness Gate 本地演练",
-    version="1.0.0",
+    version="1.1.0",
     description=(
         "模拟 Pod 容器就绪 + 共享依赖 readiness gate。"
         "依赖端点可预置延迟与状态码；同端点并发探测只实发一次（singleflight）；"
-        "实发并发受限；旧 UID/旧轮结果不能改写当前 gate 条件。"
+        "实发并发受限；排队中全员超时的共享探测跳过发包并立即让位，同端点新探测"
+        "到队尾重新排队；旧 UID/旧轮结果不能改写当前 gate 条件。"
     ),
 )
 engine = ProbeEngine(store, base_url=BASE_URL,
@@ -260,7 +261,7 @@ async def get_rounds(pod: str | None = None):
 
 
 @app.get("/probe-records", tags=["档案查询"],
-         summary="查询实际发包记录（含归并等待者、排队等待、耗时）")
+         summary="查询实际发包记录（含归并等待者、排队/实发耗时、SKIPPED 跳过）")
 async def get_probe_records():
     return {
         "max_probe_concurrency": MAX_PROBE_CONCURRENCY,

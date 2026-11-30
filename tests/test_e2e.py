@@ -298,3 +298,170 @@ def test_repeated_probes_reuse_and_archive(cl):
     recs = [r for r in cl.probes()["records"] if "/mock/deps/mq" in r["url"]]
     assert len(recs) == 2  # 串行不合并
     print("[6] 轮次档案完整，串行探测各自实发 ✔")
+
+
+def _dep_records(records, dep):
+    out = [r for r in records if r["url"].endswith(f"/mock/deps/{dep}")]
+    return sorted(out, key=lambda r: r["seq"])
+
+
+def test_expired_queued_probe_skips_and_yields_slot(cl):
+    """[修复] 排队中超时的共享探测拿到名额时全员已超时 → 跳过发包并立即让位。
+
+    布局（并发上限 2）：a、b 两个慢端点先占满名额；c 以 0.25s 短时限排队，
+    0.5s 后即超时；d 在 c 超时之后才入队。旧实现会让 c 在 ~1.0s 拿到名额后
+    仍然发出一个无人等待的 HTTP 包，把 d 顶到 ~2.0s 才发出，导致本可在 2s
+    时限内就绪的 d 超时。修复后 c 跳过发包、立即释放名额，d ~1.0s 即发出。
+    """
+    cl.cfg_dep("a", delay_ms=1000, status=200)
+    cl.cfg_dep("b", delay_ms=1000, status=200)
+    cl.cfg_dep("c", delay_ms=300, status=200)
+    cl.cfg_dep("d", delay_ms=300, status=200)
+    cl.reg("pa", [{"name": "a"}], timeout=3.0)
+    cl.reg("pb", [{"name": "b"}], timeout=3.0)
+    cl.reg("pc", [{"name": "c"}], timeout=0.25)
+    cl.reg("pd", [{"name": "d"}], timeout=2.0)
+
+    async def scenario():
+        async with httpx.AsyncClient(base_url=BASE, timeout=30) as ac:
+            # 错开创建，保证信号量 FIFO 排队顺序为 a -> b -> c -> d
+            t_a = asyncio.create_task(ac.post("/pods/pa/probe"))
+            await asyncio.sleep(0.05)
+            t_b = asyncio.create_task(ac.post("/pods/pb/probe"))
+            await asyncio.sleep(0.05)
+            t_c = asyncio.create_task(ac.post("/pods/pc/probe"))
+            await asyncio.sleep(0.6)  # 此时 c 已在 0.25s 超时且处理完成
+            t_d = asyncio.create_task(ac.post("/pods/pd/probe"))
+            r_a, r_b, r_c, r_d = await asyncio.gather(t_a, t_b, t_c, t_d)
+            return [r.json() for r in (r_a, r_b, r_c, r_d)]
+
+    t0 = time.monotonic()
+    rounds = asyncio.run(scenario())
+    wall = time.monotonic() - t0
+    by_pod = {r["pod_name"]: r for r in rounds}
+
+    # c 独立计时，0.25s 即超时；d 本可就绪，必须成功而不是被死包顶超时
+    assert by_pod["pc"]["dep_results"][0]["state"] == "TIMEOUT"
+    assert by_pod["pd"]["dep_results"][0]["state"] == "OK", \
+        "过期探测未让位，d 被无意义发包顶到超时"
+    assert by_pod["pd"]["passed"] is True
+    # 让位后整体只需两批（~1.3s），旧实现需要三批（~2.3s）
+    assert wall < 1.9, f"过期死包仍占用名额，墙钟耗时 {wall:.2f}s"
+
+    recs = cl.probes()["records"]
+    c_recs = _dep_records(recs, "c")
+    d_recs = _dep_records(recs, "d")
+    assert len(c_recs) == 1 and len(d_recs) == 1
+    c_rec, d_rec = c_recs[0], d_recs[0]
+    # c：标记为跳过、没有实际 HTTP 状态/耗时，排队时长约 1s（拿到名额才跳过）
+    assert c_rec["skipped"] is True
+    assert c_rec["state"] == "SKIPPED"
+    assert c_rec["http_status"] is None
+    assert c_rec["elapsed_ms"] is None
+    assert c_rec["skip_reason"]
+    assert c_rec["waiters"][0]["timed_out"] is True
+    assert c_rec["live_waiter_count"] == 0
+    assert 0.8 < c_rec["wait_before_send_ms"] / 1000 < 1.25
+    # d：正常实发，且在第一批（a/b）释放名额后立即发出，没有再等一个死包
+    assert d_rec["state"] == "SENDING" and d_rec["skipped"] is False
+    assert d_rec["http_status"] == 200
+    assert d_rec["started_at"] - c_rec["finished_at"] >= -0.05
+    print(f"[7] 过期探测让位：c 跳过发包（排队 {c_rec['wait_before_send_ms']:.0f}ms），"
+          f"d 如期 OK，墙钟 {wall:.2f}s ✔")
+
+
+def test_same_endpoint_requeues_at_tail_after_death(cl):
+    """[修复] 同端点新探测不并入已全员超时的排队飞行体，而是到队尾重新排队。
+
+    布局（并发上限 2）：a、b 两个慢端点先占满名额；x 以 0.25s 短时限排在
+    其后，尚未拿到名额就超时（飞行体仍保留信号量排队位次）；c 与同端点的
+    新探测 x2 之后依次入队。x2 必须新建飞行体排到队尾，不能并入死飞行体。
+    """
+    cl.cfg_dep("a", delay_ms=900, status=200)
+    cl.cfg_dep("b", delay_ms=900, status=200)
+    cl.cfg_dep("x", delay_ms=300, status=200)
+    cl.cfg_dep("c", delay_ms=200, status=200)
+    # px 用 0.25s 短时限先超时；px2 对同端点用 2s 时限重新发起探测
+    cl.reg("pa", [{"name": "a"}], timeout=3.0)
+    cl.reg("pb", [{"name": "b"}], timeout=3.0)
+    cl.reg("px", [{"name": "x"}], timeout=0.25)
+    cl.reg("px2", [{"name": "x", "timeout_seconds": 2.0}], timeout=3.0)
+    cl.reg("pc", [{"name": "c"}], timeout=3.0)
+
+    async def scenario():
+        async with httpx.AsyncClient(base_url=BASE, timeout=30) as ac:
+            # 错开创建，保证信号量 FIFO 排队顺序为 a -> b -> x -> c -> x2
+            t_a = asyncio.create_task(ac.post("/pods/pa/probe"))
+            await asyncio.sleep(0.05)
+            t_b = asyncio.create_task(ac.post("/pods/pb/probe"))
+            await asyncio.sleep(0.05)
+            t_x = asyncio.create_task(ac.post("/pods/px/probe"))
+            # 等足 px 的 0.25s 时限并留出事件轮询余量，确保超时已处理、
+            # x 飞行体已无存活等待者，但仍占着信号量队首的排队位次
+            await asyncio.sleep(0.6)
+            t_c = asyncio.create_task(ac.post("/pods/pc/probe"))
+            await asyncio.sleep(0.05)
+            # 同端点再来一次：必须新建飞行体排到 c 之后，不能并入死飞行体
+            t_x2 = asyncio.create_task(ac.post("/pods/px2/probe"))
+            return [r.json() for r in
+                    await asyncio.gather(t_a, t_b, t_x, t_c, t_x2)]
+
+    t0 = time.monotonic()
+    rounds = asyncio.run(scenario())
+    wall = time.monotonic() - t0
+    by_pod = {r["pod_name"]: r for r in rounds}
+
+    # 第一次 x 超时；重新排队后的第二次 x 在时限内成功
+    assert by_pod["px"]["dep_results"][0]["state"] == "TIMEOUT"
+    assert by_pod["px2"]["dep_results"][0]["state"] == "OK"
+    assert by_pod["px2"]["passed"] is True
+    assert by_pod["pc"]["passed"] is True
+    # 时序：a/b 在 0.9s 结束 → 死 x 立即跳过让位 → c 第二批 → 新 x 队尾
+    # 第三批。修复后整体约 1.1s；旧实现死 x 仍实发 0.3s，整体约 1.4s 且
+    # px2 会被并入死飞行体一起超时。
+    assert 0.9 < wall < 1.7, f"墙钟 {wall:.2f}s 不符合让位+队尾重排预期"
+
+    x_recs = _dep_records(cl.probes()["records"], "x")
+    assert len(x_recs) == 2, "同端点新探测必须产生独立的新飞行体"
+    first, second = x_recs
+    assert first["skipped"] is True and first["state"] == "SKIPPED"
+    assert second["skipped"] is False and second["http_status"] == 200
+    # 新飞行体 seq 更大（队尾），且在 c 之后才真正发包
+    c_rec = _dep_records(cl.probes()["records"], "c")[0]
+    assert second["seq"] > c_rec["seq"]
+    assert second["started_at"] > c_rec["started_at"]
+    # 死飞行体在第一批结束时刻（~0.9s）才跳过，证明它一直保留原排队位次
+    assert 0.8 < first["wait_before_send_ms"] / 1000 < 1.15
+    print(f"[8] 同端点重排队尾：旧 x 跳过、新 x 独立实发成功（seq {first['seq']}→"
+          f"{second['seq']}），墙钟 {wall:.2f}s ✔")
+
+
+def test_inflight_request_keeps_coalescing_until_http_finishes(cl):
+    """[回归防护] 已在发包的飞行体继续归并，直到 HTTP 请求实际结束才腾位。"""
+    cl.cfg_dep("k", delay_ms=800, status=200)
+    cl.reg("k1", [{"name": "k"}], timeout=3.0)
+    cl.reg("k2", [{"name": "k", "timeout_seconds": 0.3}], timeout=3.0)
+
+    async def scenario():
+        async with httpx.AsyncClient(base_url=BASE, timeout=30) as ac:
+            t1 = asyncio.create_task(ac.post("/pods/k1/probe"))
+            await asyncio.sleep(0.15)  # 确保 k1 已拿到名额、HTTP 进行中
+            t2 = asyncio.create_task(ac.post("/pods/k2/probe"))
+            r1, r2 = await asyncio.gather(t1, t2)
+            return r1.json(), r2.json()
+
+    r1, r2 = asyncio.run(scenario())
+    assert r1["dep_results"][0]["state"] == "OK"
+    # k2 时限 0.3s，加入时请求已发出 0.15s，剩余等待不足 → 独立超时
+    assert r2["dep_results"][0]["state"] == "TIMEOUT"
+
+    k_recs = _dep_records(cl.probes()["records"], "k")
+    assert len(k_recs) == 1, "发包中的同端点探测必须归并，不能新建飞行体"
+    rec = k_recs[0]
+    assert rec["state"] == "SENDING" and rec["skipped"] is False
+    assert rec["http_status"] == 200 and rec["coalesced"] is True
+    assert rec["waiter_count"] == 2
+    assert {w["pod_name"] for w in rec["waiters"]} == {"k1", "k2"}
+    # 先超时者标记为超时，但请求实际跑完才结束（名额未提前释放）
+    assert rec["elapsed_ms"] > 700
+    print("[9] 发包中继续归并：1 次实发承载 2 等待者，HTTP 实际结束才腾位 ✔")

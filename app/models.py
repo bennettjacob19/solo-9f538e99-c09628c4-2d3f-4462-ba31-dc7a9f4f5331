@@ -155,13 +155,26 @@ class Waiter:
         self.round_id = round_id
         self.dep_name = dep_name
         self.timeout_seconds = timeout_seconds
+        # 该等待者是否已在自己的时限内超时；由探测引擎在 wait_for 超时时置位。
+        # 飞行体拿名额时据此判断是否还有「在时限内等待」的 Pod。
+        self.timed_out = False
 
     def to_dict(self) -> dict:
         return self.__dict__
 
 
 class ProbeRecord:
-    """一次实际发出的 HTTP 探测包；被归并的等待不会产生新记录。"""
+    """一次实际发出的 HTTP 探测包；被归并的等待不会产生新记录。
+
+    state 取值：
+      QUEUED   已入队，尚未拿到并发名额（未发包）
+      SENDING  已拿到名额、HTTP 请求进行中或已结束
+      SKIPPED  拿到名额时所有等待者都已在排队期间超时，跳过本次发包
+    """
+
+    QUEUED = "QUEUED"
+    SENDING = "SENDING"
+    SKIPPED = "SKIPPED"
 
     def __init__(self, seq: int, key: str, method: str, url: str,
                  first_waiter: Waiter):
@@ -169,14 +182,21 @@ class ProbeRecord:
         self.key = key
         self.method = method
         self.url = url
+        self.state = self.QUEUED
         self.created_at = now_ts()  # 入队（登记记录）时间
         self.started_at: Optional[float] = None  # 拿到并发名额、真正发包的时间
         self.finished_at: Optional[float] = None
         self.elapsed_ms: Optional[float] = None
         self.http_status: Optional[int] = None
         self.error: Optional[str] = None
+        # 跳过发包时的原因（state == SKIPPED 才有值）
+        self.skip_reason: Optional[str] = None
         self.waiters: list[Waiter] = [first_waiter]
         self.coalesced = False  # 是否有后来的等待者搭车
+
+    @property
+    def skipped(self) -> bool:
+        return self.state == self.SKIPPED
 
     def to_dict(self) -> dict:
         return {
@@ -184,16 +204,22 @@ class ProbeRecord:
             "key": self.key,
             "method": self.method,
             "url": self.url,
+            "state": self.state,
+            "skipped": self.skipped,
+            "skip_reason": self.skip_reason,
             "created_at": self.created_at,
             "started_at": self.started_at,
             "finished_at": self.finished_at,
-            "wait_before_send_ms": round((self.started_at - self.created_at) * 1000, 3)
-            if self.started_at else None,
+            # 排队时长：发包记录取拿名额时刻；跳过记录取结束时刻
+            "wait_before_send_ms": round(
+                ((self.started_at or self.finished_at) - self.created_at) * 1000, 3
+            ) if (self.started_at or self.finished_at) else None,
             "elapsed_ms": self.elapsed_ms,
             "http_status": self.http_status,
             "error": self.error,
             "coalesced": self.coalesced,
             "waiter_count": len(self.waiters),
+            "live_waiter_count": sum(1 for w in self.waiters if not w.timed_out),
             "waiters": [w.to_dict() for w in self.waiters],
         }
 

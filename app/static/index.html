@@ -29,6 +29,9 @@
   .PENDING { background:#fff8c5; color:var(--warn); }
   .OK { background:#dafbe1; color:var(--ok); }
   .TIMEOUT,.ERROR,.UNEXPECTED_STATUS { background:#ffebe9; color:var(--bad); }
+  .SKIPPED { background:#fff8c5; color:var(--warn); }
+  .SENDING { background:#dafbe1; color:var(--ok); }
+  .QUEUED { background:#fff8c5; color:var(--warn); }
   pre { background:#f6f8fa; border:1px solid var(--bd); border-radius:6px; padding:9px; font-size:12px; overflow:auto; max-height:340px; margin:6px 0 0; }
   .muted { color:#57606a; font-size:12px; }
   .row { display:flex; gap:8px; } .row > div { flex:1; }
@@ -204,13 +207,14 @@ function renderRounds(rounds) {
 }
 function renderProbes(payload) {
   const recs = payload.records || [];
-  $('probe-table').innerHTML = `<tr><td colspan="8" class="muted">实发并发上限 MAX_PROBE_CONCURRENCY=${payload.max_probe_concurrency}；归并的搭车请求不产生新行</td></tr>
-    <tr><th>#</th><th>端点</th><th>排队ms</th><th>实发ms</th><th>HTTP</th><th>归并</th><th>等待者</th><th>错误</th></tr>` +
+  $('probe-table').innerHTML = `<tr><td colspan="9" class="muted">实发并发上限 MAX_PROBE_CONCURRENCY=${payload.max_probe_concurrency}；归并的搭车请求不产生新行；SKIPPED=排队中全员超时、跳过发包并立即让位</td></tr>
+    <tr><th>#</th><th>端点</th><th>状态</th><th>排队ms</th><th>实发ms</th><th>HTTP</th><th>归并</th><th>等待者(存活/总数)</th><th>错误/跳过原因</th></tr>` +
     recs.slice().reverse().map(x => `<tr><td>${x.seq}</td><td>${esc(x.method)} ${esc(x.url)}</td>
+      <td>${pill(x.state)}</td>
       <td>${x.wait_before_send_ms ?? '—'}</td><td>${x.elapsed_ms ?? '—'}</td>
       <td>${x.http_status ?? '—'}</td><td>${x.coalesced ? `✅ ${x.waiter_count} 等待者` : '否'}</td>
-      <td>${x.waiters.map(w=>`${esc(w.pod_name)}#${w.round_id}/${esc(w.dep_name)}/${w.timeout_seconds}s`).join('<br>')}</td>
-      <td class="muted">${esc(x.error||'')}</td></tr>`).join('');
+      <td>${x.live_waiter_count ?? 0}/${x.waiter_count}<br><span class="muted">${x.waiters.map(w=>`${esc(w.pod_name)}#${w.round_id}/${esc(w.dep_name)}/${w.timeout_seconds}s${w.timed_out?'(超时)':''}`).join('<br>')}</span></td>
+      <td class="muted">${esc(x.error || x.skip_reason || '')}</td></tr>`).join('');
 }
 function renderBiz(recs) {
   $('biz-table').innerHTML = `<tr><th>#</th><th>Pod</th><th>接单 UID</th><th>结果</th><th>说明</th><th>ms</th></tr>` +
